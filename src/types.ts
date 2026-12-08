@@ -36,6 +36,8 @@ export interface FetchAssetsOptions {
   wantKeyframes?: boolean;
   /** Seconds between keyframes; default 10 */
   keyframeIntervalSec?: number;
+  /** 抖音：是否调用官方 AI 总结；默认开启，设为 false 可关闭 */
+  wantDouyinAiSummary?: boolean;
 }
 
 export interface AssetManifest {
@@ -61,6 +63,13 @@ export interface AssetManifest {
   articleJsonPath?: string;
   /** 正文图片的本地路径（仅 wantKeyframes=true 时下载） */
   imagePaths?: string[];
+  /** 抖音官方 AI 总结正文；不是逐字稿，不要当原话引用 */
+  aiSummaryText?: string;
+  aiSummaryPath?: string;
+  aiSummaryJsonPath?: string;
+  aiSummarySource?: "douyin_ai";
+  /** guest = 游客无痕上下文，account = 已登录 Chrome */
+  aiSummaryMode?: "guest" | "account";
   notes?: string[];
 }
 
@@ -78,6 +87,8 @@ export class VideoMcpError extends Error {
       | "WEIXIN_CAPTCHA"
       | "SUMMARY_UNSET"
       | "CACHE_MISS"
+      | "DOUYIN_AI_UNAVAILABLE"
+      | "DOUYIN_AI_EMPTY"
       | "INTERNAL",
   ) {
     super(message);

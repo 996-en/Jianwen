@@ -307,6 +307,7 @@ function videoCandidates(aweme: DouyinAweme): string[] {
 
 export class DouyinAdapter implements PlatformAdapter {
   readonly platform = "douyin";
+  readonly supportsDouyinAiSummary = true;
 
   canHandle(input: string): boolean {
     return isDouyinInput(input);

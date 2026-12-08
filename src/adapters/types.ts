@@ -25,6 +25,8 @@ export interface MediaFetchResult {
 
 export interface PlatformAdapter {
   readonly platform: string;
+  /** 是否支持复用已登录 Chrome 调用抖音官方 AI 总结（目前只有真实抖音适配器） */
+  readonly supportsDouyinAiSummary?: boolean;
   canHandle(input: string): boolean;
   resolve(input: string): Promise<VideoRef>;
   fetchMedia(

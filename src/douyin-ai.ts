@@ -1,0 +1,651 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { VideoMcpError, type VideoRef } from "./types.js";
+
+/**
+ * 抖音官方 AI 总结（flower/stream）。
+ *
+ * 这个接口强制校验 a_bogus，而 a_bogus 由抖音页面里的安全 SDK 在发请求时自动补上。
+ * 因此这里不移植签名算法，而是通过 CDP 连到用户已经登录的 Chrome，在抖音页面里
+ * 用 fetch 发请求：页面 SDK 会自动签名，登录态也直接复用浏览器里的 Cookie。
+ */
+
+const READY_TIMEOUT_MS = 25_000;
+const GUEST_READY_TIMEOUT_MS = 18_000;
+const REQUEST_TIMEOUT_MS = 150_000;
+const GUEST_REQUEST_TIMEOUT_MS = 75_000;
+
+export type DouyinAiMode = "guest" | "account";
+
+export interface DouyinAiResult {
+  text: string;
+  conversationId?: string;
+  searchId?: string;
+  /** guest = 无痕游客上下文；account = 已登录的 Chrome 配置 */
+  mode: DouyinAiMode;
+}
+
+export interface ParsedFlowerSse {
+  /** 最终累计正文；接口用 updateDataModel 的 /content 覆盖式更新 */
+  text: string;
+  conversationId?: string;
+  searchId?: string;
+  /** 统计字段，便于排查流结构变化 */
+  events: number;
+  cards: number;
+}
+
+interface PageFetchResult {
+  status: number;
+  contentType: string | null;
+  body: string;
+  error?: string;
+}
+
+interface CdpTargetInfo {
+  targetId: string;
+  type: string;
+  url: string;
+  /** 无痕/隔离上下文才有；默认（已登录）窗口没有这个字段 */
+  browserContextId?: string;
+}
+
+interface PendingCommand {
+  method: string;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/** 极简 CDP 客户端：只用到 Target / Runtime 两类命令。 */
+class CdpConnection {
+  private readonly pending = new Map<number, PendingCommand>();
+  private seq = 0;
+  private closed = false;
+
+  private constructor(private readonly ws: WebSocket) {
+    ws.onmessage = (event) => {
+      let message: {
+        id?: number;
+        result?: unknown;
+        error?: { message?: string };
+      };
+      try {
+        message = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+      if (message.id === undefined) return;
+      const pending = this.pending.get(message.id);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      this.pending.delete(message.id);
+      if (message.error) {
+        pending.reject(new Error(`CDP ${pending.method}: ${message.error.message ?? "unknown error"}`));
+      } else {
+        pending.resolve(message.result);
+      }
+    };
+    ws.onclose = () => this.failAll(new Error("CDP 连接已关闭"));
+    ws.onerror = () => this.failAll(new Error("CDP 连接出错"));
+  }
+
+  static async open(url: string, timeoutMs = 8_000): Promise<CdpConnection> {
+    const ws = new WebSocket(url);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        reject(new Error(`连接 Chrome 调试端口超时：${url}`));
+      }, timeoutMs);
+      ws.onopen = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      ws.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error(`无法连接 Chrome 调试端口：${url}`));
+      };
+    });
+    return new CdpConnection(ws);
+  }
+
+  send<T>(
+    method: string,
+    params: Record<string, unknown> = {},
+    sessionId?: string,
+    timeoutMs = 15_000,
+  ): Promise<T> {
+    if (this.closed) return Promise.reject(new Error("CDP 连接已关闭"));
+    const id = ++this.seq;
+    const payload: Record<string, unknown> = { id, method, params };
+    if (sessionId) payload.sessionId = sessionId;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP ${method} 超时（${timeoutMs}ms）`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        method,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer,
+      });
+      try {
+        this.ws.send(JSON.stringify(payload));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.failAll(new Error("CDP 连接已关闭"));
+    try {
+      this.ws.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  private failAll(error: Error): void {
+    if (this.closed && this.pending.size === 0) return;
+    this.closed = true;
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pending.clear();
+  }
+}
+
+async function evaluate<T>(
+  cdp: CdpConnection,
+  sessionId: string,
+  expression: string,
+  timeoutMs: number,
+): Promise<T> {
+  const response = await cdp.send<{
+    result?: { value?: T };
+    exceptionDetails?: { text?: string; exception?: { description?: string } };
+  }>(
+    "Runtime.evaluate",
+    { expression, awaitPromise: true, returnByValue: true },
+    sessionId,
+    timeoutMs,
+  );
+  if (response.exceptionDetails) {
+    throw new Error(
+      response.exceptionDetails.exception?.description ??
+        response.exceptionDetails.text ??
+        "抖音页面脚本执行失败",
+    );
+  }
+  return response.result?.value as T;
+}
+
+async function findDebuggerUrl(): Promise<string> {
+  const explicit = process.env.VIDEO_MCP_CHROME_CDP_URL?.trim();
+  if (explicit) return explicit;
+
+  const home = os.homedir();
+  const candidates = [
+    process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, "Google", "Chrome", "User Data", "DevToolsActivePort")
+      : undefined,
+    path.join(home, "Library", "Application Support", "Google", "Chrome", "DevToolsActivePort"),
+    path.join(home, ".config", "google-chrome", "DevToolsActivePort"),
+    path.join(home, ".config", "chromium", "DevToolsActivePort"),
+  ].filter((value): value is string => Boolean(value));
+
+  for (const file of candidates) {
+    try {
+      const [port, wsPath] = (await fs.readFile(file, "utf8")).trim().split(/\r?\n/);
+      if (port && wsPath) return `ws://127.0.0.1:${port}${wsPath}`;
+    } catch {
+      // 换下一个候选路径
+    }
+  }
+
+  throw new VideoMcpError(
+    "找不到正在运行的 Chrome 调试端口。请先启动带 --remote-debugging-port=9222 的 Chrome（游客模式不需要登录，登录兜底才需要登录抖音）；" +
+      "也可以用 VIDEO_MCP_CHROME_CDP_URL 直接指定 ws:// 地址。",
+    "DOUYIN_AI_UNAVAILABLE",
+  );
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function attachDouyinPage(
+  cdp: CdpConnection,
+): Promise<{ sessionId: string; createdTargetId?: string }> {
+  const { targetInfos } = await cdp.send<{ targetInfos: CdpTargetInfo[] }>("Target.getTargets");
+  let target = targetInfos.find(
+    (item) =>
+      item.type === "page" &&
+      !item.url.startsWith("devtools://") &&
+      // 只复用默认窗口（已登录），不要误连到游客无痕上下文
+      !item.browserContextId &&
+      /^https:\/\/www\.douyin\.com\//.test(item.url),
+  );
+
+  let createdTargetId: string | undefined;
+  if (!target) {
+    const created = await cdp.send<{ targetId: string }>("Target.createTarget", {
+      url: "https://www.douyin.com/?recommend=1",
+      background: true,
+    });
+    createdTargetId = created.targetId;
+    target = { targetId: created.targetId, type: "page", url: "https://www.douyin.com/?recommend=1" };
+  }
+
+  const attached = await cdp.send<{ sessionId: string }>("Target.attachToTarget", {
+    targetId: target.targetId,
+    flatten: true,
+  });
+  return { sessionId: attached.sessionId, createdTargetId };
+}
+
+async function waitForDouyinPage(
+  cdp: CdpConnection,
+  sessionId: string,
+  timeoutMs = READY_TIMEOUT_MS,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = "";
+  while (Date.now() < deadline) {
+    try {
+      const ready = await evaluate<boolean>(
+        cdp,
+        sessionId,
+        `(() => {
+          if (document.readyState !== "complete") return false;
+          const fetchSource = typeof window.fetch === "function" ? String(window.fetch) : "";
+          return /hookConfig|ucProxyParam|secureOpenArgs/.test(fetchSource);
+        })()`,
+        5_000,
+      );
+      if (ready) return;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+    await sleep(500);
+  }
+  throw new VideoMcpError(
+    `抖音页面还没准备好（可能还在加载，或页面结构变了）。${lastError ? `最后错误：${lastError}` : ""}`,
+    "DOUYIN_AI_UNAVAILABLE",
+  );
+}
+
+/**
+ * 在抖音页面里发请求并读完整条 SSE。
+ * 这段函数会被序列化后交给 Runtime.evaluate 执行，因此不要引用闭包外的变量。
+ */
+async function requestFlowerInPage(input: {
+  itemId: string;
+  duration: number;
+  timeoutMs: number;
+}): Promise<PageFetchResult> {
+  const query = "总结当前视频内容";
+  const cookie = document.cookie;
+  const pickCookie = (name: string): string => {
+    const match = cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]*)`));
+    return match?.[1] ?? "";
+  };
+
+  const verifyFp = pickCookie("s_v_web_id");
+  const deviceId = localStorage.getItem("device_id") || pickCookie("device_id") || "";
+  const conversationId = crypto.randomUUID();
+  const searchUniqueId = String(Date.now());
+
+  const extra = {
+    appId: "6383",
+    itemId: input.itemId,
+    duration: String(Math.max(1, Math.round(input.duration || 1))),
+    query,
+    client_server_extra: JSON.stringify({
+      ask_ai_client_config: JSON.stringify({ need_personal_summary: "" }),
+    }),
+    yumme_scene: "video_summary",
+  };
+
+  const params: Record<string, string> = {
+    count: "5",
+    cursor: "0",
+    token: "search",
+    ai_page_type: "ai_chat",
+    ai_search_enter_from_group_id: input.itemId,
+    search_channel: "aweme_ai_chat",
+    enable_ai_tab_new_framework: "1",
+    need_integration_card: "1",
+    ai_chat_message_use_lynx: "1",
+    version_code: "32.1.0",
+    enter_method: "video_summary",
+    enter_from: "comment_ai_analysis",
+    search_type: "ai_chat_search",
+    aid: "6383",
+    keyword: query,
+    search_source: "comment_ai_analysis_first_default",
+    use_container_protocol: "1",
+    conversation_id: conversationId,
+    query,
+    use_a2ui_protocol: "1",
+    page_name: "comment_ai_analysis",
+    related_gid: input.itemId,
+    conversation_rank: "1",
+    pre_search_id: "",
+    is_user_triggered: "0",
+    scene: "comment_2tab",
+    need_personal_recommend: "1",
+    device_platform: "web",
+    search_unique_id: searchUniqueId,
+  };
+  if (deviceId) params.device_id = deviceId;
+  if (verifyFp) {
+    params.verifyFp = verifyFp;
+    params.fp = verifyFp;
+  }
+  // 这个接口的 query 里还要带一份扁平化的 extra[...]，不能只放在 body 的 extra 对象里。
+  params["extra[appId]"] = extra.appId;
+  params["extra[itemId]"] = String(extra.itemId);
+  params["extra[duration]"] = String(extra.duration);
+  params["extra[query]"] = extra.query;
+  params["extra[client_server_extra]"] = extra.client_server_extra;
+  params["extra[yumme_scene]"] = extra.yumme_scene;
+
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) search.set(key, value);
+
+  // body 用同名参数，但 extra 是对象；a_bogus 由页面安全 SDK 只加到 URL 上。
+  // query 里那份扁平化的 extra[...] 不要重复放进 body。
+  const bodyParams: Record<string, string> = {};
+  for (const [key, value] of Object.entries(params)) {
+    if (!key.startsWith("extra[")) bodyParams[key] = value;
+  }
+  const payload: Record<string, unknown> = { ...bodyParams, extra };
+
+  const response = await fetch(`/aweme/v1/flower/stream/?${search.toString()}`, {
+    method: "POST",
+    headers: {
+      accept: "*/*",
+      "content-type": "application/json; charset=UTF-8",
+      "x-secsdk-csrf-token": "DOWNGRADE",
+    },
+    body: JSON.stringify(payload),
+    credentials: "include",
+    signal: AbortSignal.timeout(input.timeoutMs),
+  });
+
+  const contentType = response.headers.get("content-type");
+  if (!contentType || !contentType.includes("text/event-stream")) {
+    const text = await response.text().catch(() => "");
+    return {
+      status: response.status,
+      contentType,
+      body: text.slice(0, 1_000),
+      error: "not-sse",
+    };
+  }
+  if (!response.body) {
+    return { status: response.status, contentType, body: "", error: "empty-body" };
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let body = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    body += decoder.decode(value, { stream: true });
+  }
+  body += decoder.decode();
+  return { status: response.status, contentType, body };
+}
+
+/** 解析 flower/stream 的 SSE，取 updateDataModel 里累计的 /content 正文。 */
+export function parseFlowerSse(raw: string): ParsedFlowerSse {
+  const blocks = raw.replace(/\r\n/g, "\n").split("\n\n");
+  let content = "";
+  let conversationId: string | undefined;
+  let searchId: string | undefined;
+  let events = 0;
+  let cards = 0;
+
+  for (const block of blocks) {
+    if (!block.trim()) continue;
+    let event = "";
+    let type = "";
+    const data: string[] = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      else if (line.startsWith("type:")) type = line.slice(5).trim();
+      else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+    }
+    if (event) events += 1;
+
+    const payload = data.join("\n");
+    if (!payload) continue;
+    let json: unknown;
+    try {
+      json = JSON.parse(payload);
+    } catch {
+      continue;
+    }
+    if (type === "server_client_data") {
+      const record = json as Record<string, unknown>;
+      if (typeof record.conversation_id === "string") conversationId = record.conversation_id;
+      if (typeof record.search_id === "string") searchId = record.search_id;
+    } else if (type === "ai_card") {
+      cards += 1;
+      const found = { text: "" };
+      collectContent(json, found);
+      if (found.text) content = found.text;
+    }
+  }
+
+  return { text: cleanAiText(content), conversationId, searchId, events, cards };
+}
+
+/** 去掉 A2UI 里的高亮标记，保留纯文本给模型读。 */
+function cleanAiText(text: string): string {
+  return text
+    .replace(/<\/?mark[^>]*>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .trim();
+}
+
+function collectContent(value: unknown, out: { text: string }): void {
+  if (!value || typeof value !== "object") return;
+  const record = value as Record<string, unknown>;
+  const model = record.updateDataModel;
+  if (model && typeof model === "object") {
+    const update = model as Record<string, unknown>;
+    if (update.path === "/content" && typeof update.value === "string") {
+      out.text = update.value;
+    }
+  }
+  for (const child of Object.values(record)) {
+    if (child && typeof child === "object") collectContent(child, out);
+  }
+}
+
+function douyinAiPreference(): "guest-first" | "guest" | "account" {
+  const raw = process.env.VIDEO_MCP_DOUYIN_AI_MODE?.trim().toLowerCase();
+  if (raw === "guest" || raw === "account") return raw;
+  return "guest-first";
+}
+
+/**
+ * 游客模式：新开一个无痕浏览器上下文，不携带已登录 Cookie。
+ * 用完立即关标签并销毁上下文，不污染主配置。
+ */
+async function fetchInGuestContext(
+  cdp: CdpConnection,
+  ref: VideoRef,
+  timeoutMs: number,
+): Promise<ParsedFlowerSse> {
+  const context = await cdp.send<{ browserContextId: string }>("Target.createBrowserContext", {
+    disposeOnDetach: true,
+  });
+  let targetId: string | undefined;
+  try {
+    const created = await cdp.send<{ targetId: string }>("Target.createTarget", {
+      // 直接打开视频页，不打开推荐流，避免额外触发别的 AI 请求
+      url: `https://www.douyin.com/video/${encodeURIComponent(ref.id)}`,
+      background: true,
+      browserContextId: context.browserContextId,
+    });
+    targetId = created.targetId;
+    const attached = await cdp.send<{ sessionId: string }>("Target.attachToTarget", {
+      targetId,
+      flatten: true,
+    });
+    await waitForDouyinPage(cdp, attached.sessionId, GUEST_READY_TIMEOUT_MS);
+    return await requestAndParse(cdp, attached.sessionId, ref, timeoutMs, "guest");
+  } finally {
+    if (targetId) {
+      try {
+        await cdp.send("Target.closeTarget", { targetId }, undefined, 3_000);
+      } catch {
+        // 标签页可能已经关闭
+      }
+    }
+    try {
+      await cdp.send(
+        "Target.disposeBrowserContext",
+        { browserContextId: context.browserContextId },
+        undefined,
+        3_000,
+      );
+    } catch {
+      // 上下文可能已随连接断开而销毁
+    }
+  }
+}
+
+/** 登录模式：复用默认窗口里的抖音标签，找不到就新开一个。 */
+async function fetchInAccountContext(
+  cdp: CdpConnection,
+  ref: VideoRef,
+  timeoutMs: number,
+): Promise<{ parsed: ParsedFlowerSse; createdTargetId?: string }> {
+  const attached = await attachDouyinPage(cdp);
+  try {
+    await waitForDouyinPage(cdp, attached.sessionId, READY_TIMEOUT_MS);
+    const parsed = await requestAndParse(cdp, attached.sessionId, ref, timeoutMs, "account");
+    return { parsed, createdTargetId: attached.createdTargetId };
+  } catch (err) {
+    if (attached.createdTargetId) {
+      try {
+        await cdp.send("Target.closeTarget", { targetId: attached.createdTargetId }, undefined, 3_000);
+      } catch {
+        // 忽略清理失败
+      }
+    }
+    throw err;
+  }
+}
+
+async function requestAndParse(
+  cdp: CdpConnection,
+  sessionId: string,
+  ref: VideoRef,
+  timeoutMs: number,
+  mode: DouyinAiMode,
+): Promise<ParsedFlowerSse> {
+  const result = await evaluate<PageFetchResult>(
+    cdp,
+    sessionId,
+    `(${requestFlowerInPage.toString()})(${JSON.stringify({
+      itemId: ref.id,
+      duration: ref.durationSec,
+      timeoutMs: Math.max(30_000, timeoutMs - 20_000),
+    })})`,
+    timeoutMs,
+  );
+
+  const label = mode === "guest" ? "游客模式" : "登录模式";
+  if (result.error === "not-sse") {
+    throw new VideoMcpError(
+      `抖音 AI（${label}）没有返回总结（HTTP ${result.status}，content-type=${result.contentType ?? "空"}）：` +
+        `${result.body.slice(0, 300) || "响应为空"}。请确认 Chrome 能正常打开抖音视频，并稍后再试。`,
+      "DOUYIN_AI_EMPTY",
+    );
+  }
+
+  const parsed = parseFlowerSse(result.body);
+  if (!parsed.text) {
+    throw new VideoMcpError(
+      `抖音 AI（${label}）返回了流（${result.body.length} 字节，${parsed.events} 个事件），但没有找到总结正文。`,
+      "DOUYIN_AI_EMPTY",
+    );
+  }
+  return parsed;
+}
+
+export async function fetchDouyinAiSummary(
+  ref: VideoRef,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<DouyinAiResult> {
+  if (options.signal?.aborted) {
+    throw new VideoMcpError("客户端已取消抖音 AI 总结请求。", "DOUYIN_AI_UNAVAILABLE");
+  }
+
+  const debuggerUrl = await findDebuggerUrl();
+  const cdp = await CdpConnection.open(debuggerUrl);
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const preference = douyinAiPreference();
+  let createdTargetId: string | undefined;
+  let guestError: Error | undefined;
+
+  const onAbort = (): void => cdp.close();
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    // 默认先用游客上下文试一次；成功就不碰登录态。
+    if (preference !== "account") {
+      try {
+        const parsed = await fetchInGuestContext(cdp, ref, Math.min(GUEST_REQUEST_TIMEOUT_MS, timeoutMs));
+        return { ...parsed, mode: "guest" };
+      } catch (err) {
+        guestError = err instanceof Error ? err : new Error(String(err));
+        if (preference === "guest" || options.signal?.aborted) throw guestError;
+      }
+    }
+
+    try {
+      const account = await fetchInAccountContext(cdp, ref, timeoutMs);
+      createdTargetId = account.createdTargetId;
+      return { ...account.parsed, mode: "account" };
+    } catch (err) {
+      const accountError = err instanceof Error ? err : new Error(String(err));
+      if (guestError) {
+        throw new VideoMcpError(
+          `游客模式失败：${guestError.message}；登录模式也失败：${accountError.message}`,
+          "DOUYIN_AI_EMPTY",
+        );
+      }
+      throw accountError;
+    }
+  } finally {
+    options.signal?.removeEventListener("abort", onAbort);
+    if (createdTargetId) {
+      try {
+        await cdp.send("Target.closeTarget", { targetId: createdTargetId }, undefined, 3_000);
+      } catch {
+        // 标签页可能已经被用户关掉
+      }
+    }
+    cdp.close();
+  }
+}

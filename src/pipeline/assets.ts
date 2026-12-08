@@ -5,6 +5,7 @@ import { getAsrProvider, keepDownloadedMedia, whisperBin, whisperLanguage, whisp
 import type { CacheStore } from "../cache/store.js";
 import type { PlatformAdapter } from "../adapters/types.js";
 import { formatAsrSegments, parseWhisperJson } from "./asr-text.js";
+import { fetchDouyinAiSummary } from "../douyin-ai.js";
 import {
   VideoMcpError,
   type AssetManifest,
@@ -249,9 +250,17 @@ export async function fetchAssets(
 ): Promise<AssetManifest> {
   const wantSubtitles = options.wantSubtitles !== false;
   const provider = getAsrProvider();
-  // ASR 默认开启：只要配置了 provider 且调用方没显式 wantAsr:false 就转写。
-  // 平台带字幕时会在下面自动跳过，不会白跑一遍转写。
-  const asrEnabled = options.wantAsr !== false && provider !== "none";
+  // 抖音默认走官方 AI 总结：不下载整段视频、不抽音，几秒就能拿到概括。
+  // 只有调用方明确 wantAsr:true 时才抽音/转写；其他平台保持原来的默认行为。
+  const douyinAiSupported = ref.platform === "douyin" && adapter.supportsDouyinAiSummary === true;
+  // 默认只走 AI 总结；wantAsr:true 表示用户要逐字稿，此时跳过 AI（除非显式 wantDouyinAiSummary:true）。
+  const aiSummaryEnabled =
+    douyinAiSupported &&
+    options.wantDouyinAiSummary !== false &&
+    (options.wantDouyinAiSummary === true || options.wantAsr !== true);
+  const asrEnabled =
+    (douyinAiSupported && aiSummaryEnabled ? options.wantAsr === true : options.wantAsr !== false) &&
+    provider !== "none";
   // 关键帧默认不取：只要文字时不必下载整段视频（抖音尤其明显）。
   const wantKeyframes = options.wantKeyframes === true;
   const interval = options.keyframeIntervalSec ?? 10;
@@ -305,6 +314,44 @@ export async function fetchAssets(
   let subtitleText = wantSubtitles ? media.subtitleText : undefined;
   let subtitlePath = wantSubtitles ? media.subtitlePath : undefined;
 
+  // 抖音视频默认调用官方 AI 总结：不下载音频、不跑 Whisper，几秒就能拿到概括。
+  let aiSummaryText: string | undefined;
+  let aiSummaryPath: string | undefined;
+  let aiSummaryJsonPath: string | undefined;
+  let aiSummaryMode: "guest" | "account" | undefined;
+  if (aiSummaryEnabled) {
+    context.onProgress?.("正在请求抖音官方 AI 总结");
+    const ai = await fetchDouyinAiSummary(ref, { signal: context.signal });
+    aiSummaryText = ai.text;
+    aiSummaryMode = ai.mode;
+    aiSummaryPath = path.join(destDir, "douyin-ai.txt");
+    aiSummaryJsonPath = path.join(destDir, "douyin-ai.json");
+    await fs.writeFile(aiSummaryPath, `${ai.text}\n`, "utf8");
+    await fs.writeFile(
+      aiSummaryJsonPath,
+      `${JSON.stringify(
+        {
+          ref,
+          createdAt: new Date().toISOString(),
+          source: "douyin_ai",
+          mode: ai.mode,
+          conversationId: ai.conversationId,
+          searchId: ai.searchId,
+          text: ai.text,
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    const asrHint = options.wantAsr === true ? "" : " Set wantAsr=true for ASR.";
+    notes.push(
+      `Used Douyin's official AI summary in ${ai.mode === "guest" ? "a guest (not logged-in) context" : "the logged-in Chrome profile"} ` +
+        "(no video download, no audio extraction). " +
+        `This is a paraphrase, not a verbatim transcript.${asrHint}`,
+    );
+  }
+
   if (!wantSubtitles) {
     subtitleText = undefined;
     subtitlePath = undefined;
@@ -315,7 +362,7 @@ export async function fetchAssets(
   if (wantKeyframes && media.storyboardError) {
     notes.push(`Storyboard unavailable (${media.storyboardError}); falling back to video download + ffmpeg.`);
   }
-  if (!subtitleText && !audioPath && !videoPath && !media.keyframePaths?.length) {
+  if (!subtitleText && !audioPath && !videoPath && !media.keyframePaths?.length && !aiSummaryText) {
     notes.push("No subtitles or media available. Enable wantAsr or wantKeyframes to try downloading media.");
   }
 
@@ -327,7 +374,7 @@ export async function fetchAssets(
     notes.push("ASR skipped because platform subtitles were available.");
   } else if (!asrEnabled && options.wantAsr === true) {
     notes.push("ASR skipped: VIDEO_MCP_ASR_PROVIDER is none. Set whisper_local or openai_compatible.");
-  } else if (!asrEnabled && !subtitleText) {
+  } else if (!asrEnabled && !subtitleText && !aiSummaryText) {
     notes.push(
       "No platform subtitles; set VIDEO_MCP_ASR_PROVIDER=whisper_local (or openai_compatible) to transcribe the audio.",
     );
@@ -427,6 +474,11 @@ export async function fetchAssets(
     audioPath,
     videoPath,
     keyframePaths,
+    aiSummaryText,
+    aiSummaryPath,
+    aiSummaryJsonPath,
+    aiSummarySource: aiSummaryText ? "douyin_ai" : undefined,
+    aiSummaryMode,
     notes,
   };
 

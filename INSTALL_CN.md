@@ -6,7 +6,7 @@
 
 1. 安装 **Node.js 20+**（[nodejs.org](https://nodejs.org/) 或 `winget install OpenJS.NodeJS.LTS`）。
 2. 安装 **ffmpeg**，并确认命令行能运行 `ffmpeg -version`。
-3. 准备 **whisper.cpp**（可选，只有要本地转写时）：把程序和模型放进项目的 `Release/`，服务会自动探测，详见 [README.zh-CN.md](./README.zh-CN.md) 的 Whisper 章节。
+3. 准备 **whisper.cpp**（可选，只有要本地转写时）：把程序和模型放进项目的 `Release/`，服务会自动探测，详见 [README.md](./README.md) 的 Whisper 章节。
 4. 把本项目文件夹拷到本机，例如：`C:\Users\你的用户名\jianwen`。
 5. 要解析抖音时，再准备一个能打开抖音网页的浏览器（导出 Cookie 用）。
 
@@ -90,4 +90,4 @@ npm test
 | 需要关键帧但没有图 | 调用时传 `wantKeyframes: true`，并安装 ffmpeg |
 | summarize 报错 | 未配置 `VIDEO_MCP_SUMMARY_*` 时属预期，请配齐或改用素材 |
 
-更细的说明见 [README.zh-CN.md](./README.zh-CN.md)（英文：[README.md](./README.md)），其中「接入 MCP 客户端」一节含 Cursor / Claude Desktop / Pi 的完整配置与不接客户端时的自测步骤。
+更细的说明见 [README.md](./README.md)（英文：[README.en.md](./README.en.md)），其中「接入 MCP 客户端」一节含 Cursor / Claude Desktop / Pi 的完整配置与不接客户端时的自测步骤。

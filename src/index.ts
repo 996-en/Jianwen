@@ -84,19 +84,21 @@ server.tool(
 
 server.tool(
   "fetch_assets",
-  "Cache video assets (subtitles, optional ASR, up to 6 storyboard frames; fall back to video download + ffmpeg if storyboard is unavailable), or parse a text page (Weixin public-account article, Bilibili dynamic/column, Douyin long article or image post, Xiaohongshu image note) into article.md plus optional images. Douyin long articles also keep article.original.md (raw Markdown) and article.json (raw article_info). Local ASR timeout is estimated from durationSec or overridden with asrTimeoutSec; long operations report progress. Returns local paths. Bilibili exposes subtitles and a storyboard; Douyin has neither, so Douyin downloads the video only when ASR/frames are requested; text pages skip ASR/ffmpeg entirely.",
+  "Cache video assets (subtitles, optional ASR, up to 6 storyboard frames; fall back to video download + ffmpeg if storyboard is unavailable), or parse a text page (Weixin public-account article, Bilibili dynamic/column, Douyin long article or image post, Xiaohongshu image note) into article.md plus optional images. Douyin long articles also keep article.original.md (raw Markdown) and article.json (raw article_info). Douyin videos default to Douyin's official AI summary (requires Chrome with remote debugging; tries a disposable guest context first and falls back to the logged-in profile; no audio download, no ASR); set wantAsr=true to request a transcript instead (this skips the AI call), or wantDouyinAiSummary=false to skip the AI call without requesting ASR. Local ASR timeout is estimated from durationSec or overridden with asrTimeoutSec; long operations report progress. Returns local paths. Bilibili exposes subtitles and a storyboard; Douyin has neither, so Douyin downloads the video only when ASR/frames are requested; text pages skip ASR/ffmpeg entirely.",
   {
     url: z.string().optional(),
     id: z.string().optional(),
     ref: videoRefSchema.optional(),
     wantSubtitles: z.boolean().optional().default(true),
     wantAsr: z.boolean().optional()
-      .describe("Transcribe the audio with ASR. Defaults to on when VIDEO_MCP_ASR_PROVIDER is configured (and is skipped automatically when the platform already has subtitles); set false to force it off."),
+      .describe("Transcribe the audio with ASR. For Douyin videos this defaults to off because the official AI summary is used; set true to force audio extraction and ASR. Other platforms default to on when VIDEO_MCP_ASR_PROVIDER is configured (and skip automatically when subtitles exist)."),
     asrTimeoutSec: z.number().int().min(30).max(86400).optional()
       .describe("Optional Whisper process timeout in seconds; defaults to durationSec * 3 + 120 (min 300, max 86400). Does not change the MCP client's timeout."),
     wantKeyframes: z.boolean().optional().default(false)
       .describe("Extract representative frames for videos, or download article/image-post images (Weixin, Bilibili dynamics/columns, Douyin and Xiaohongshu image posts). Defaults to false: without it only text (platform subtitles, ASR, or article text) is collected, which avoids downloading the whole video on Douyin and avoids fetching dozens of images for image posts. Set true when you need to see the picture."),
     keyframeIntervalSec: z.number().optional().default(10),
+    wantDouyinAiSummary: z.boolean().optional()
+      .describe("Douyin only: call Douyin's official AI summary (default on). Set false to skip it. Ignored on other platforms."),
   },
   async (args, extra) => {
     const started = Date.now();
@@ -126,12 +128,27 @@ server.tool(
         reportProgress();
       }
       const adapter = adapterByPlatform(ref.platform);
+      const douyinAiDefault =
+        ref.platform === "douyin" &&
+        adapter.supportsDouyinAiSummary === true &&
+        args.wantDouyinAiSummary !== false &&
+        (args.wantDouyinAiSummary === true || args.wantAsr !== true);
+      if (
+        args.wantAsr !== false &&
+        (!douyinAiDefault || args.wantAsr === true) &&
+        getAsrProvider() === "whisper_local" &&
+        ref.durationSec > 0
+      ) {
+        stage = `视频时长 ${ref.durationSec} 秒；Whisper 最长 ${args.asrTimeoutSec ?? estimateAsrTimeoutSec(ref.durationSec)} 秒`;
+        reportProgress();
+      }
       const manifest = await fetchAssets(adapter, ref, cache, {
         wantSubtitles: args.wantSubtitles,
         wantAsr: args.wantAsr,
         asrTimeoutSec: args.asrTimeoutSec,
         wantKeyframes: args.wantKeyframes,
         keyframeIntervalSec: args.keyframeIntervalSec,
+        wantDouyinAiSummary: args.wantDouyinAiSummary,
       }, {
         signal: extra.signal,
         onProgress: (next) => { stage = next; reportProgress(); },
