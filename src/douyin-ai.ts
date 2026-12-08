@@ -1,3 +1,5 @@
+import { spawn, spawnSync } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,8 +9,9 @@ import { VideoMcpError, type VideoRef } from "./types.js";
  * 抖音官方 AI 总结（flower/stream）。
  *
  * 这个接口强制校验 a_bogus，而 a_bogus 由抖音页面里的安全 SDK 在发请求时自动补上。
- * 因此这里不移植签名算法，而是通过 CDP 连到用户已经登录的 Chrome，在抖音页面里
- * 用 fetch 发请求：页面 SDK 会自动签名，登录态也直接复用浏览器里的 Cookie。
+ * 因此这里不移植签名算法，而是通过 CDP 打开抖音页面，在页面里用 fetch 发请求：
+ * 页面 SDK 会自动签名。默认启动一个隐藏的无头 Chrome 游客实例，不弹窗口、不碰登录态；
+ * 只有显式选择登录模式时，才连接用户已经登录的 Chrome。
  */
 
 const READY_TIMEOUT_MS = 25_000;
@@ -22,7 +25,7 @@ export interface DouyinAiResult {
   text: string;
   conversationId?: string;
   searchId?: string;
-  /** guest = 无痕游客上下文；account = 已登录的 Chrome 配置 */
+  /** guest = 托管无头游客 Chrome；account = 已登录的 Chrome 配置 */
   mode: DouyinAiMode;
 }
 
@@ -192,7 +195,193 @@ async function evaluate<T>(
   return response.result?.value as T;
 }
 
-async function findDebuggerUrl(): Promise<string> {
+interface ManagedChrome {
+  url: string;
+  dispose: () => Promise<void>;
+}
+
+interface BrowserSession {
+  cdp: CdpConnection;
+  dispose: () => Promise<void>;
+}
+
+/** 进程异常退出时兜底清理；正常路径由 dispose() 负责。 */
+const managedChromeProcesses = new Set<ChildProcess>();
+process.once("exit", () => {
+  for (const child of managedChromeProcesses) {
+    if (!child.pid) continue;
+    if (process.platform === "win32") {
+      try {
+        spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+      } catch {
+        // 进程可能已经退出
+      }
+    } else {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // 进程组可能已经退出
+      }
+    }
+  }
+});
+
+function chromeCandidates(): string[] {
+  const candidates: Array<string | undefined> = [
+    process.env.VIDEO_MCP_CHROME_PATH,
+    process.env.ProgramFiles
+      ? path.join(process.env.ProgramFiles, "Google", "Chrome", "Application", "chrome.exe")
+      : undefined,
+    process.env["ProgramFiles(x86)"]
+      ? path.join(process.env["ProgramFiles(x86)"], "Google", "Chrome", "Application", "chrome.exe")
+      : undefined,
+    process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, "Google", "Chrome", "Application", "chrome.exe")
+      : undefined,
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ];
+  return candidates.filter((value): value is string => Boolean(value));
+}
+
+async function findChromeExecutable(): Promise<string> {
+  for (const candidate of chromeCandidates()) {
+    try {
+      await fs.access(candidate);
+      return candidate;
+    } catch {
+      // 换下一个候选路径
+    }
+  }
+  throw new VideoMcpError(
+    "找不到 Chrome/Chromium。请安装 Chrome，或用 VIDEO_MCP_CHROME_PATH 指定可执行文件路径。",
+    "DOUYIN_AI_UNAVAILABLE",
+  );
+}
+
+async function killChrome(child: ChildProcess): Promise<void> {
+  if (!child.pid || child.exitCode !== null) return;
+  if (process.platform === "win32") {
+    const result = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    if (result.status !== 0) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // 进程可能已经退出
+      }
+    }
+  } else {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // 进程可能已经退出
+      }
+    }
+  }
+
+  const deadline = Date.now() + 2_000;
+  while (child.exitCode === null && Date.now() < deadline) await sleep(100);
+}
+
+/**
+ * 启动一个独立的无头 Chrome 游客实例：临时 profile、随机调试端口、不登录。
+ * 因为不碰用户现有的 Chrome 会话，所以不会触发 Chrome 的“允许远程调试”授权弹窗。
+ */
+async function launchManagedChrome(): Promise<ManagedChrome> {
+  const executable = await findChromeExecutable();
+  const profileDir = await fs.mkdtemp(path.join(os.tmpdir(), "jianwen-chrome-"));
+  const args = [
+    "--headless=new",
+    "--disable-gpu",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profileDir}`,
+    "--window-size=1280,800",
+    "--mute-audio",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--metrics-recording-only",
+    "--disable-blink-features=AutomationControlled",
+    "about:blank",
+  ];
+  const child = spawn(executable, args, {
+    stdio: ["ignore", "ignore", "pipe"],
+    windowsHide: true,
+    detached: process.platform !== "win32",
+  });
+  managedChromeProcesses.add(child);
+  child.once("exit", () => managedChromeProcesses.delete(child));
+  child.once("error", () => managedChromeProcesses.delete(child));
+
+  let exited = false;
+  child.once("exit", () => {
+    exited = true;
+  });
+  child.once("error", () => {
+    exited = true;
+  });
+  let stderr = "";
+  child.stderr?.on("data", (chunk: Buffer | string) => {
+    stderr = (stderr + String(chunk)).slice(-2_000);
+  });
+
+  const portFile = path.join(profileDir, "DevToolsActivePort");
+  let port = "";
+  let wsPath = "";
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    if (exited) break;
+    try {
+      const [candidatePort, candidatePath] = (await fs.readFile(portFile, "utf8"))
+        .trim()
+        .split(/\r?\n/);
+      if (candidatePort && candidatePath) {
+        port = candidatePort.trim();
+        wsPath = candidatePath.trim();
+        break;
+      }
+    } catch {
+      // 文件还没写好
+    }
+    await sleep(200);
+  }
+
+  if (!port || !wsPath) {
+    await killChrome(child);
+    await fs.rm(profileDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => undefined);
+    const detail = stderr.trim() ? `：${stderr.trim().slice(0, 300)}` : "";
+    throw new VideoMcpError(`后台无头 Chrome 启动失败${detail}`, "DOUYIN_AI_UNAVAILABLE");
+  }
+
+  let disposed = false;
+  return {
+    url: `ws://127.0.0.1:${port}${wsPath}`,
+    dispose: async () => {
+      if (disposed) return;
+      disposed = true;
+      await killChrome(child);
+      managedChromeProcesses.delete(child);
+      await fs
+        .rm(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+        .catch(() => undefined);
+    },
+  };
+}
+
+/** 登录模式：连接用户已经登录的 Chrome，可能触发 Chrome 的远程调试授权。 */
+async function findExistingDebuggerUrl(): Promise<string> {
   const explicit = process.env.VIDEO_MCP_CHROME_CDP_URL?.trim();
   if (explicit) return explicit;
 
@@ -216,10 +405,38 @@ async function findDebuggerUrl(): Promise<string> {
   }
 
   throw new VideoMcpError(
-    "找不到正在运行的 Chrome 调试端口。请先启动带 --remote-debugging-port=9222 的 Chrome（游客模式不需要登录，登录兜底才需要登录抖音）；" +
-      "也可以用 VIDEO_MCP_CHROME_CDP_URL 直接指定 ws:// 地址。",
+    "登录模式需要连接已开启远程调试的 Chrome，但没找到调试端口。默认游客模式不需要登录；" +
+      "如果确实要用登录态，请用 VIDEO_MCP_CHROME_CDP_URL 指定 ws:// 地址。",
     "DOUYIN_AI_UNAVAILABLE",
   );
+}
+
+async function openGuestBrowser(): Promise<BrowserSession> {
+  const explicit = process.env.VIDEO_MCP_CHROME_CDP_URL?.trim();
+  if (explicit) {
+    const cdp = await CdpConnection.open(explicit);
+    return { cdp, dispose: async () => cdp.close() };
+  }
+
+  const managed = await launchManagedChrome();
+  try {
+    const cdp = await CdpConnection.open(managed.url);
+    return {
+      cdp,
+      dispose: async () => {
+        cdp.close();
+        await managed.dispose();
+      },
+    };
+  } catch (error) {
+    await managed.dispose();
+    throw error;
+  }
+}
+
+async function openAccountBrowser(): Promise<BrowserSession> {
+  const cdp = await CdpConnection.open(await findExistingDebuggerUrl());
+  return { cdp, dispose: async () => cdp.close() };
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -481,12 +698,13 @@ function collectContent(value: unknown, out: { text: string }): void {
 
 function douyinAiPreference(): "guest-first" | "guest" | "account" {
   const raw = process.env.VIDEO_MCP_DOUYIN_AI_MODE?.trim().toLowerCase();
-  if (raw === "guest" || raw === "account") return raw;
-  return "guest-first";
+  if (raw === "guest" || raw === "guest-first" || raw === "account") return raw;
+  // 默认只走托管无头游客，绝不连接用户现有 Chrome，避免授权弹窗。
+  return "guest";
 }
 
 /**
- * 游客模式：新开一个无痕浏览器上下文，不携带已登录 Cookie。
+ * 游客模式：在托管的无头 Chrome 里新开一个无痕浏览器上下文，不携带已登录 Cookie。
  * 用完立即关标签并销毁上下文，不污染主配置。
  */
 async function fetchInGuestContext(
@@ -601,30 +819,51 @@ export async function fetchDouyinAiSummary(
     throw new VideoMcpError("客户端已取消抖音 AI 总结请求。", "DOUYIN_AI_UNAVAILABLE");
   }
 
-  const debuggerUrl = await findDebuggerUrl();
-  const cdp = await CdpConnection.open(debuggerUrl);
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const preference = douyinAiPreference();
-  let createdTargetId: string | undefined;
   let guestError: Error | undefined;
+  let activeCdp: CdpConnection | undefined;
 
-  const onAbort = (): void => cdp.close();
+  const onAbort = (): void => activeCdp?.close();
   options.signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
-    // 默认先用游客上下文试一次；成功就不碰登录态。
+    // 默认只走托管的无头游客 Chrome：不连接用户现有 Chrome，因此不会弹授权窗口。
     if (preference !== "account") {
+      let guestSession: BrowserSession | undefined;
       try {
-        const parsed = await fetchInGuestContext(cdp, ref, Math.min(GUEST_REQUEST_TIMEOUT_MS, timeoutMs));
+        guestSession = await openGuestBrowser();
+        activeCdp = guestSession.cdp;
+        if (options.signal?.aborted) {
+          throw new VideoMcpError("客户端已取消抖音 AI 总结请求。", "DOUYIN_AI_UNAVAILABLE");
+        }
+        const parsed = await fetchInGuestContext(
+          guestSession.cdp,
+          ref,
+          Math.min(GUEST_REQUEST_TIMEOUT_MS, timeoutMs),
+        );
         return { ...parsed, mode: "guest" };
       } catch (err) {
         guestError = err instanceof Error ? err : new Error(String(err));
-        if (preference === "guest" || options.signal?.aborted) throw guestError;
+      } finally {
+        if (guestSession) await guestSession.dispose();
+        activeCdp = undefined;
+      }
+
+      if (preference === "guest" || options.signal?.aborted) {
+        throw guestError ?? new VideoMcpError("游客模式启动失败。", "DOUYIN_AI_UNAVAILABLE");
       }
     }
 
+    let accountSession: BrowserSession | undefined;
+    let createdTargetId: string | undefined;
     try {
-      const account = await fetchInAccountContext(cdp, ref, timeoutMs);
+      accountSession = await openAccountBrowser();
+      activeCdp = accountSession.cdp;
+      if (options.signal?.aborted) {
+        throw new VideoMcpError("客户端已取消抖音 AI 总结请求。", "DOUYIN_AI_UNAVAILABLE");
+      }
+      const account = await fetchInAccountContext(accountSession.cdp, ref, timeoutMs);
       createdTargetId = account.createdTargetId;
       return { ...account.parsed, mode: "account" };
     } catch (err) {
@@ -636,16 +875,23 @@ export async function fetchDouyinAiSummary(
         );
       }
       throw accountError;
+    } finally {
+      if (createdTargetId && accountSession) {
+        try {
+          await accountSession.cdp.send(
+            "Target.closeTarget",
+            { targetId: createdTargetId },
+            undefined,
+            3_000,
+          );
+        } catch {
+          // 标签页可能已经被用户关掉
+        }
+      }
+      if (accountSession) await accountSession.dispose();
+      activeCdp = undefined;
     }
   } finally {
     options.signal?.removeEventListener("abort", onAbort);
-    if (createdTargetId) {
-      try {
-        await cdp.send("Target.closeTarget", { targetId: createdTargetId }, undefined, 3_000);
-      } catch {
-        // 标签页可能已经被用户关掉
-      }
-    }
-    cdp.close();
   }
 }

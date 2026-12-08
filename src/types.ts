@@ -68,7 +68,7 @@ export interface AssetManifest {
   aiSummaryPath?: string;
   aiSummaryJsonPath?: string;
   aiSummarySource?: "douyin_ai";
-  /** guest = 游客无痕上下文，account = 已登录 Chrome */
+  /** guest = 托管无头游客 Chrome，account = 已登录 Chrome */
   aiSummaryMode?: "guest" | "account";
   notes?: string[];
 }

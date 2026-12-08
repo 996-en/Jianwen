@@ -34,7 +34,7 @@
 1. 支持 `https://www.douyin.com/video/<aweme_id>`、图文 `/note/<id>`、长文 `/article/<id>`、主页弹窗的 `?modal_id=<aweme_id>`、`v.douyin.com/...` 分享短链（App 复制的整段分享文字也可以，短链会被跟随拿到作品 ID），以及 19 位裸 aweme id。个人主页（`/user/...`）、合集／短剧和直播间属于“多条作品”或实时流，返回 `UNSUPPORTED_URL` 并提示改成单个作品链接。
 2. 元数据来自网页版详情接口 `GET https://www.douyin.com/aweme/v1/web/aweme/detail/`。该接口不接受裸请求：既需要浏览器签发的访客身份（`UIFID`、`ttwid` 等），也需要 query 签名。所以本项目按 `VIDEO_MCP_DOUYIN_COOKIES` → `VIDEO_MCP_DOUYIN_COOKIE_FILE` → 项目根目录 `.douyin-cookies.txt` 的顺序取 Cookie（最后一个就是默认值，通常不用配 `env`），并自行计算 `x-secsdk-web-signature`；签名公式写在 `src/adapters/douyin-sign.ts` 顶部，与浏览器实际发出的签名逐字节一致。
 3. Cookie 缺失或失效返回 `COOKIE_REQUIRED`。Cookie 必须来自**同一个浏览器会话**（访客 `UIFID` 与 `ttwid` 是成套签发的），自行拼接或伪造 `UIFID` 会得到 `403 Blocked by ArgusSecurityPlugin`。不需要 `a_bogus` 和 `msToken`。
-4. **视频默认使用抖音官方 AI 总结。** `fetch_assets` 会在真实抖音页面里 `POST https://www.douyin.com/aweme/v1/flower/stream/`，读取 SSE 流；总结写入 `douyin-ai.txt` 和 `douyin-ai.json`（`aiSummarySource: "douyin_ai"`，另有 `aiSummaryMode: "guest" | "account"`）。默认先开一个**一次性无痕游客上下文**（不需要登录），失败再用已登录的 Chrome 配置。需要 Chrome 开着调试端口（自动读 `DevToolsActivePort`，可用 `VIDEO_MCP_CHROME_CDP_URL` 覆盖）；整个过程**不下载视频、不抽音**。结果是概括，不是逐字稿。可用 `VIDEO_MCP_DOUYIN_AI_MODE=account` 跳过游客，或设 `guest` 关闭登录兜底。
+4. **视频默认使用抖音官方 AI 总结。** `fetch_assets` 会在真实抖音页面里 `POST https://www.douyin.com/aweme/v1/flower/stream/`，读取 SSE 流；总结写入 `douyin-ai.txt` 和 `douyin-ai.json`（`aiSummarySource: "douyin_ai"`，另有 `aiSummaryMode: "guest" | "account"`）。默认会启动一个**独立的无头 Chrome 游客实例**（临时配置目录、随机调试端口、不登录、不显示窗口），因此不需要你手动开无痕，不会连接或读取你日常使用的 Chrome，也不会触发 Chrome 的“允许远程调试”授权弹窗；用完自动结束进程并删除临时目录。只有显式设 `VIDEO_MCP_DOUYIN_AI_MODE=guest-first` 才会在游客失败后回落到已登录的 Chrome（此时可能出现授权提示），`account` 则只连已登录的 Chrome。整个过程**不下载视频、不抽音**。结果是概括，不是逐字稿。Chrome 路径可用 `VIDEO_MCP_CHROME_PATH` 指定；`VIDEO_MCP_CHROME_CDP_URL` 只用于显式接管一个已存在的调试浏览器。
 5. **ASR 对抖音是显式选项。** 传 `wantAsr: true` 才下载音轨并转写，同时跳过 AI 总结（除非也传 `wantDouyinAiSummary: true`）。抖音**没有字幕轨道，也没有故事板**；请求 ASR 或关键帧时会下载 `play_addr` 的完整 mp4（h264 + aac）；`bit_rate[*].play_addr` 多是纯视频 DASH 流、没有音轨，所以不使用。之后复用原有管线：ffmpeg 转单声道 16 kHz WAV 做 ASR、ffmpeg 抽帧。
    **只要转写、不要画面时**：ffmpeg 会直接读 CDN 地址，而不是先下整片 —— 抖音 CDN 支持 `206 Partial Content` 且 `moov` 在文件头，因此只需下载音轨部分（11 分钟的视频约 10 MB，而不是 35 MB），并一次性写成 16 kHz WAV。任何一步失败（没装 ffmpeg、CDN 拒 Range、签名过期）都会静默回落到整片下载，所以**产物完全一样，只是省流量／省磁盘**；总耗时基本不变，因为大头是 Whisper。想恢复“总是先下整片”设 `VIDEO_MCP_DOUYIN_FAST_AUDIO=0`。
 6. 抖音网页接口通常把 `play_count` 返回为 0，因此 `stats.views` 会留空而不是填 0。作者 ID 是 `sec_uid` 字符串，放不进数字型的 `authorId`，改放在 `extras.authorSecUid`。
@@ -113,7 +113,7 @@ src/                         正式代码，`npm run build` 只编译这里（�
     douyin-text.ts           抖音图文与长文：article_info 解析、图片地址提取、
                              article.md/article.original.md/article.json 写入
     douyin-sign.ts           抖音 query 签名 x-secsdk-web-signature 与固定网页端参数（纯函数）
-    douyin-ai.ts             抖音官方 AI 总结：优先游客的 CDP、页面内签名请求、
+    douyin-ai.ts             抖音官方 AI 总结：托管无头 Chrome 游客、页面内签名请求、
                              SSE 解析（不下载音频）
     weixin.ts                微信公众号图文：URL 识别、HTML 标题/正文/图片解析、chksm 兜底、
                              article.md/article.html 写入
@@ -247,8 +247,9 @@ npx @modelcontextprotocol/inspector node dist/index.js
 | `VIDEO_MCP_DOUYIN_COOKIES` | 直接给出 `Cookie` 头原文（代替文件），其中必须含 `UIFID`。 |
 | `VIDEO_MCP_DOUYIN_UA` | 自定义抖音请求的 User-Agent（默认 Windows 上的 Chrome 156），建议与签发 Cookie 的浏览器保持一致。 |
 | `VIDEO_MCP_DOUYIN_FAST_AUDIO` | **默认开启**：仅需转写的抖音请求会让 ffmpeg 直接从 CDN 流式抽音轨，不再下载整片 mp4（11 分钟视频约 10 MB，而不再 35 MB）；任何失败都会自动回落到整片下载。设 `0` 可改为总是下载整片。 |
-| `VIDEO_MCP_CHROME_CDP_URL` | 已开着调试端口的 Chrome 的 WebSocket 地址，用于抖音官方 AI 总结。**可选**：默认自动读 Chrome 的 `DevToolsActivePort`；只有自定义配置目录或非默认端口时才需要设。 |
-| `VIDEO_MCP_DOUYIN_AI_MODE` | 抖音 AI 总结用哪种浏览器身份。默认 `guest-first`：先试一次性无痕游客上下文，失败再回落到已登录的 Chrome；`guest` 关闭登录兜底；`account` 跳过游客，始终用登录配置。 |
+| `VIDEO_MCP_CHROME_PATH` | Chrome/Chromium 可执行文件路径；默认自动查找系统 Chrome。仅游客模式启动无头 Chrome 时使用。 |
+| `VIDEO_MCP_CHROME_CDP_URL` | 显式接管一个已存在的 Chrome 调试地址；设置后游客/登录模式都直接用它，不再启动无头实例。通常不需要。 |
+| `VIDEO_MCP_DOUYIN_AI_MODE` | 抖音 AI 总结用哪种浏览器身份。默认 `guest`：只启动独立无头游客 Chrome，绝不连接日常 Chrome；`guest-first` 游客失败后回落已登录 Chrome（可能弹调试授权）；`account` 只用已登录 Chrome。 |
 | `VIDEO_MCP_WEIXIN_UA` | 自定义微信请求的 User-Agent（默认 Windows 上的 Chrome 156）。 |
 | `VIDEO_MCP_WEIXIN_CHKSM` | 可选：微信长链的 `chksm` 签名。短链通常不需要；显式值优先于缓存，否则复用上次成功的 token，再尝试相邻文章、搜索和内置文章种子。 |
 | `VIDEO_MCP_WEIXIN_CHKSM_FILE` | 覆盖 chksm 与种子链接的持久化位置（默认 `<cache>/weixin/chksm.json`）。 |

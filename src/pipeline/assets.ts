@@ -346,7 +346,7 @@ export async function fetchAssets(
     );
     const asrHint = options.wantAsr === true ? "" : " Set wantAsr=true for ASR.";
     notes.push(
-      `Used Douyin's official AI summary in ${ai.mode === "guest" ? "a guest (not logged-in) context" : "the logged-in Chrome profile"} ` +
+      `Used Douyin's official AI summary in ${ai.mode === "guest" ? "an isolated headless guest browser" : "the logged-in Chrome profile"} ` +
         "(no video download, no audio extraction). " +
         `This is a paraphrase, not a verbatim transcript.${asrHint}`,
     );
