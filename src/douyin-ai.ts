@@ -629,10 +629,27 @@ async function requestFlowerInPage(input: {
   return { status: response.status, contentType, body };
 }
 
-/** 解析 flower/stream 的 SSE，取 updateDataModel 里累计的 /content 正文。 */
+interface SurfaceAccumulator {
+  /** 按首次出现的顺序记录 surfaceId，决定拼接顺序 */
+  order: string[];
+  /** 每个 surface 最后一次 /content；同一段内容会被重复推送多次 */
+  texts: Map<string, string>;
+  /** 当前正在更新的 surface；updateDataModel 本身不带 surfaceId */
+  current?: string;
+  /** 兼容旧协议：流里没有任何 surfaceId 时，退回“最后一整段覆盖”的行为 */
+  legacy: string;
+}
+
+/**
+ * 解析 flower/stream 的 SSE，取 updateDataModel 里累计的 /content 正文。
+ *
+ * 抖音会把长答案拆成多个 A2UI surface（`...:first_round`、`...:text:1`、`...:text:2`），
+ * 每段各自流式更新；只保留最后一次 /content 会丢掉前面的段落，所以这里按 surface
+ * 分别记录最后一次内容，再按出现顺序拼接。
+ */
 export function parseFlowerSse(raw: string): ParsedFlowerSse {
   const blocks = raw.replace(/\r\n/g, "\n").split("\n\n");
-  let content = "";
+  const acc: SurfaceAccumulator = { order: [], texts: new Map(), legacy: "" };
   let conversationId: string | undefined;
   let searchId: string | undefined;
   let events = 0;
@@ -664,36 +681,118 @@ export function parseFlowerSse(raw: string): ParsedFlowerSse {
       if (typeof record.search_id === "string") searchId = record.search_id;
     } else if (type === "ai_card") {
       cards += 1;
-      const found = { text: "" };
-      collectContent(json, found);
-      if (found.text) content = found.text;
+      collectSurfaceContent(json, acc);
     }
   }
 
-  return { text: cleanAiText(content), conversationId, searchId, events, cards };
+  const text = acc.order.length
+    ? joinSurfaces(acc.order.map((id) => acc.texts.get(id) ?? ""))
+    : acc.legacy;
+
+  return { text: cleanAiText(text), conversationId, searchId, events, cards };
 }
 
-/** 去掉 A2UI 里的高亮标记，保留纯文本给模型读。 */
-function cleanAiText(text: string): string {
-  return text
-    .replace(/<\/?mark[^>]*>/gi, "")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .trim();
+function registerSurface(id: string, acc: SurfaceAccumulator): string {
+  if (!acc.texts.has(id)) {
+    acc.texts.set(id, "");
+    acc.order.push(id);
+  }
+  return id;
 }
 
-function collectContent(value: unknown, out: { text: string }): void {
+/** 按协议顺序遍历 A2UI 结构：createSurface / surfaceId 决定后续 /content 归属哪一段。 */
+function collectSurfaceContent(value: unknown, acc: SurfaceAccumulator): void {
   if (!value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const child of value) collectSurfaceContent(child, acc);
+    return;
+  }
   const record = value as Record<string, unknown>;
+
+  const surface = record.createSurface;
+  if (surface && typeof surface === "object") {
+    const id = (surface as Record<string, unknown>).surfaceId;
+    if (typeof id === "string") acc.current = registerSurface(id, acc);
+  }
+  if (typeof record.surfaceId === "string") {
+    acc.current = registerSurface(record.surfaceId, acc);
+  }
+
   const model = record.updateDataModel;
   if (model && typeof model === "object") {
     const update = model as Record<string, unknown>;
     if (update.path === "/content" && typeof update.value === "string") {
-      out.text = update.value;
+      if (acc.current) acc.texts.set(acc.current, update.value);
+      // 没有 surfaceId 时，legacy 保持“最后一次覆盖”的老行为
+      acc.legacy = update.value;
     }
   }
-  for (const child of Object.values(record)) {
-    if (child && typeof child === "object") collectContent(child, out);
+
+  for (const child of Object.values(record)) collectSurfaceContent(child, acc);
+}
+
+/** 拼接多段正文；同一段内容被重复推送或整体覆盖时去重，避免读起来重复。 */
+function joinSurfaces(pieces: string[]): string {
+  let joined = "";
+  for (const piece of pieces) {
+    const text = piece.trim();
+    if (!text) continue;
+    if (!joined) {
+      joined = text;
+      continue;
+    }
+    // 后一段包含前一段：说明是同一段答案的后续版本，替换而不是追加
+    if (text.startsWith(joined)) {
+      joined = text;
+      continue;
+    }
+    // 完全重复的片段（同一 chunk 推了两次）只保留一份
+    if (text.length > 20 && joined.includes(text)) continue;
+    joined += `\n\n${text}`;
   }
+  return joined;
+}
+
+/** 抖音的 <timestamp-title timestamp="00:55" title="…"> 是时间点小标题，转成可读文本。 */
+function timestampTitleToText(attrs: string): string {
+  const timestamp = /\btimestamp="([^"]*)"/.exec(attrs)?.[1];
+  const title = /\btitle="([^"]*)"/.exec(attrs)?.[1];
+  if (!title) return timestamp ? `[${timestamp}]` : "";
+  return timestamp ? `[${timestamp}] ${title}` : title;
+}
+
+/** 去掉 A2UI 标签和平台追加的推荐追问，保留纯文本给模型读。 */
+function cleanAiText(text: string): string {
+  return stripTrailingSuggestion(
+    text
+      .replace(
+        /<timestamp-title\b([^>]*)>[\s\S]*?<\/timestamp-title>|<timestamp-title\b([^>]*)\/>/gi,
+        (_match, paired: string | undefined, selfClosing: string | undefined) =>
+          timestampTitleToText(paired ?? selfClosing ?? ""),
+      )
+      .replace(/<\/?mark[^>]*>/gi, "")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim(),
+  );
+}
+
+/**
+ * 抖音会在答案末尾追加一句“想知道…吗？”的推荐追问，用来引导继续对话；
+ * 它不是视频内容，混进正文会让模型误以为是作者说的。只删最后一行且以“想知道”开头的短句。
+ */
+function stripTrailingSuggestion(text: string): string {
+  const lines = text.split("\n");
+  let last = lines.length - 1;
+  while (last >= 0 && !lines[last].trim()) last -= 1;
+  if (last < 0) return text;
+  const tail = lines[last].trim();
+  if (tail.length > 120 || !tail.startsWith("想知道")) return text;
+
+  const kept = lines.slice(0, last);
+  while (kept.length && !kept[kept.length - 1].trim()) kept.pop();
+  return kept.join("\n");
 }
 
 function douyinAiPreference(): "guest-first" | "guest" | "account" {
