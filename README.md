@@ -61,7 +61,21 @@ Cookie 会过期（几周到几个月），失效表现是 `COOKIE_REQUIRED` 或
 
 ### 小红书（实验性支持）
 
-- 支持单篇公开视频和图文笔记，可传 `xhslink.com`／`xhslink.cn` 分享短链（或整段分享文字），也可传 `xiaohongshu.com/explore/<id>` 或 `/discovery/item/<id>` 长链。请保留原链接里的 `xsec_token` 等参数；旧链接打不开时可重新复制分享链接。
+- 支持单篇公开视频和图文笔记，可传 `xhslink.com`／`xhslink.cn` 分享短链（或整段分享文字），也可传 `xiaohongshu.com/explore/<id>` 或 `/discovery/item/<id>` 长链，以及 24 位十六进制裸笔记 ID（如 `6b1cbe41000000000401e007`）。请保留原链接里的 `xsec_token` 等参数；旧链接打不开时可重新复制分享链接。
+- **视频默认使用点点 AI 分析。** `fetch_assets` 自动开一个独立的 Chrome，新开 `ai_chat` 标签页，发送笔记 ID 并读取点点回复，之后关掉这个标签页和浏览器。结果写入 `diandian-ai.txt` 和 `diandian-ai.json`（`aiSummarySource: "xiaohongshu_diandian"`，`aiSummaryMode: "diandian"`）。
+- **第一次用只需要登录一次。** 程序在 `%LOCALAPPDATA%\Jianwen\xhs-diandian-profile` 维护一个专用 Chrome 数据目录，登录信息存在里面，以后直接复用，你不用自己开浏览器。首次调用会弹出 Chrome 窗口，在里面扫码登录小红书即可，登录后自动继续（最多等 120 秒）。想换目录就设 `VIDEO_MCP_XHS_DIANDIAN_PROFILE`。
+- **会比你自己浏览器更容易触发验证。** 这个专用目录对小红书来说等于一台新设备，首次登录可能出现验证码或安全验证。程序不会去绕过这些验证，需要你手动处理。如果你更想用日常浏览器那个身份，见下面的 `cdp` 模式。
+- **`cdp` 模式（可选）。** 设 `VIDEO_MCP_XHS_DIANDIAN_MODE=cdp` 后，程序不再自己开浏览器，而是连接你已经开着的、带调试端口的 Chrome：完全退出 Chrome 后执行 `& "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222`，在该窗口登录小红书。此模式下程序只新开和关闭自己的标签页，不动你的浏览器进程。浏览器启动参数由你自己那条命令决定，所以反自动化开关是否生效取决于启动时有没有加 `--disable-blink-features=AutomationControlled`；逐字输入和页面脚本注入不受影响，仍然生效。也可用 `VIDEO_MCP_CHROME_CDP_URL=ws://127.0.0.1:<端口>/devtools/browser/<id>` 指定地址。
+- **不读不导出 Cookie。** 两种模式都不保存、不导出任何凭据；登录状态只在 Chrome 自己的配置目录里。
+- **登录过期会明确报错。** 返回 `XHS_DIANDIAN_LOGIN_EXPIRED` 并提示重新登录，未登录时会等最多 120 秒，不会静默回退。分析结果是 AI 概括，不是原文或逐字稿，可能包含错误（实测出现过把 2021 年写成 2011 年），建议对照原文核实。
+- **每次提问前先开一个空白新对话。** 点点会把新发的 ID 当成对上一轮的追问，答案会混入上一个作品的内容，所以程序会先点左上角那个纯图标的新对话按钮（`aria-label="新对话"`），确认轮数归零后才输入笔记 ID。你在侧边栏看到的历史记录不会被删改。
+- **提问过程按真人操作走。** 点「新对话」和点输入框发的都是真实鼠标事件（有轨迹、有按下和松开），笔记 ID 是像人抄号码那样分段敲进去的：一次连着敲 3~5 个字符，停 0.4~1 秒再敲下一段，偶尔敲错一个字再退格，所有等待都带随机抖动，等回答时鼠标偶尔轻微移动。这样页面收到的点击 `isTrusted` 为 true，输入有完整的 `keydown`／`keypress`／`beforeinput`／`input`／`keyup`，不会出现「0 毫秒塞进 24 个字符、全程没有鼠标」这种只有脚本才有的特征；启动的 Chrome 也会关掉 `AutomationControlled` 并把 `navigator.webdriver` 恢复成普通浏览器的样子。代价是每次真实提问慢 6~9 秒。排查页面结构或按钮时，可设 `VIDEO_MCP_XHS_DIANDIAN_HUMAN=0` 退回直接插入。
+- **同一篇只问一次。** 第一次拿到分析后写进缓存，之后再要同一篇直接复用本地结果（`notes` 里会写「已复用本地缓存的点点分析，本次未重复提问」），不会重复打扰平台。想重新问就删掉该笔记缓存目录，或传 `wantXhsDiandianSummary: false` 后单独看媒体流程。
+- **多个请求排队执行。** 同一个 Chrome 配置目录只能开一个浏览器、一个「新对话」，所以点点请求会串行跑，避免两个调用互相清掉对方的对话。
+- **跳过点点。** 传 `wantAsr: true` 或 `wantKeyframes: true` 会跳过点点直接走媒体下载流程；传 `wantXhsDiandianSummary: false` 可显式禁用点点。
+- **两次提问之间至少隔 1 秒。** 就算是不同笔记连续调用，也会先等够间隔再发下一条，不会出现连点一样的行为。设 `VIDEO_MCP_XHS_DIANDIAN_MIN_INTERVAL_MS=0` 可以关掉。命中缓存不调平台，不受影响。
+- **连续失败会停手。** 连续 2 次出现异常（页面结构变了、等回答超时、被要求验证）就停下来直接报错，不再自动重试，并在错误里写出最后一次原因。状态记在 `%LOCALAPPDATA%\Jianwen\xhs-diandian-breaker.json`，15 分钟后自动恢复；想立刻恢复就删掉这个文件（或用 `VIDEO_MCP_XHS_DIANDIAN_BREAKER` 换位置）。登录过期不计入，因为那是要你去登录。
+- **普通失败回退。** 点点遇到网络超时、页面结构变化等普通错误时，会自动回退到原有的小红书媒体解析流程（读取网页、下载视频、ASR 转写），并在 `notes` 中记录回退原因。登录过期和找不到调试端口不静默回退，而是返回明确错误。
 - `resolve_video` 从笔记自带的数据读取点赞、评论、收藏和分享数，不会额外请求。平台没给的数字不填，明确返回的 0 会保留。`1.2万` 会换算为约 12000，带 `+` 的数字只表示至少有那么多。
 - 网页读取使用系统 `curl`（Windows 为 `curl.exe`）。优先匿名读取；如需登录态，可配置 `VIDEO_MCP_XHS_COOKIES`、`VIDEO_MCP_XHS_COOKIE_FILE` 或项目根目录的 `.xhs-cookies.txt`，但不能保证过期链接或不可见笔记能打开。
 - 图文会生成 `article.md`，默认不下载图片；需要看图时传 `wantKeyframes: true`。视频复用现有 ASR 和抽帧流程。
@@ -250,6 +264,11 @@ npx @modelcontextprotocol/inspector node dist/index.js
 | `VIDEO_MCP_CHROME_PATH` | Chrome/Chromium 可执行文件路径；默认自动查找系统 Chrome。仅游客模式启动无头 Chrome 时使用。 |
 | `VIDEO_MCP_CHROME_CDP_URL` | 显式接管一个已存在的 Chrome 调试地址；设置后游客/登录模式都直接用它，不再启动无头实例。通常不需要。 |
 | `VIDEO_MCP_DOUYIN_AI_MODE` | 抖音 AI 总结用哪种浏览器身份。默认 `guest`：只启动独立无头游客 Chrome，绝不连接日常 Chrome；`guest-first` 游客失败后回落已登录 Chrome（可能弹调试授权）；`account` 只用已登录 Chrome。 |
+| `VIDEO_MCP_XHS_DIANDIAN_MODE` | 小红书点点的浏览器身份。默认 `profile`：程序自己开一个专用 Chrome；设 `cdp` 则连接你已开的调试端口浏览器。 |
+| `VIDEO_MCP_XHS_DIANDIAN_PROFILE` | 专用 Chrome 数据目录；默认 `%LOCALAPPDATA%\Jianwen\xhs-diandian-profile`（macOS/Linux 在 `XDG_DATA_HOME` 或 `~/.local/share`）。登录一次后一直有效。 |
+| `VIDEO_MCP_XHS_DIANDIAN_MIN_INTERVAL_MS` | 两次真实提问之间的最小间隔，默认 `1000`（1 秒），`0` 关闭。命中缓存不受影响。 |
+| `VIDEO_MCP_XHS_DIANDIAN_HUMAN` | 提问过程拟人化，默认开启（逐字输入、真实鼠标事件、随机停顿、反自动化启动参数、抹掉 `navigator.webdriver`）。设 `0` 关闭，仅用于排查页面结构。 |
+| `VIDEO_MCP_XHS_DIANDIAN_BREAKER` | 连续失败熔断状态文件；默认与 profile 目录同级。删掉即立刻恢复。 |
 | `VIDEO_MCP_WEIXIN_UA` | 自定义微信请求的 User-Agent（默认 Windows 上的 Chrome 156）。 |
 | `VIDEO_MCP_WEIXIN_CHKSM` | 可选：微信长链的 `chksm` 签名。短链通常不需要；显式值优先于缓存，否则复用上次成功的 token，再尝试相邻文章、搜索和内置文章种子。 |
 | `VIDEO_MCP_WEIXIN_CHKSM_FILE` | 覆盖 chksm 与种子链接的持久化位置（默认 `<cache>/weixin/chksm.json`）。 |

@@ -70,7 +70,7 @@ server.tool(
   "Resolve a Bilibili video/dynamic/column or a Douyin video, image post or long article, a Weixin public-account article, or a Xiaohongshu video/image note into a VideoRef (title, author, publishedAt and platform extras). Bilibili also accepts bangumi and course episodes (metadata + episode), dynamics (/opus/<id>) and columns (/read/cv<id>), which come back as text with image URLs. Douyin accepts /video/<id>, /note/<id> (image posts), /article/<id> (long articles), ?modal_id=<id>, bare 19-digit ids and v.douyin.com share links; user home pages, collections and live rooms are rejected with an explicit message because they hold many works. Douyin requires browser guest cookies via VIDEO_MCP_DOUYIN_COOKIE_FILE or VIDEO_MCP_DOUYIN_COOKIES; Weixin long links may need VIDEO_MCP_WEIXIN_CHKSM, while short mp.weixin.qq.com/s/<id> links usually work directly. Xiaohongshu accepts xhslink.com and xhslink.cn share links and /explore/ or /discovery/item/ note links; keep the complete xsec_token when present. Public xhslink notes need no login. Optional VIDEO_MCP_XHS_COOKIE_FILE (default <project>/.xhs-cookies.txt from npm run xhs:cookies) enables signed local feed fallback when page tokens expire.",
   {
     url: z.string().optional().describe("Bilibili watch/page URL (video with optional ?p=N, /bangumi/play/ep|ss|md, /cheese/play/ep|ss, /opus/<id>, /read/cv<id>), b23.tv short link, Douyin URL (/video, /note, /article, ?modal_id=) or v.douyin.com share text, Weixin article URL (mp.weixin.qq.com/s/...), or Xiaohongshu note/share URL"),
-    id: z.string().optional().describe("BV id (e.g. BV1xx...), av number, or Douyin aweme id"),
+    id: z.string().optional().describe("BV id (e.g. BV1xx...), av number, Douyin aweme id, or Xiaohongshu 24-char hex note id"),
   },
   async ({ url, id }) => {
     try {
@@ -84,7 +84,7 @@ server.tool(
 
 server.tool(
   "fetch_assets",
-  "Cache video assets (subtitles, optional ASR, up to 6 storyboard frames; fall back to video download + ffmpeg if storyboard is unavailable), or parse a text page (Weixin public-account article, Bilibili dynamic/column, Douyin long article or image post, Xiaohongshu image note) into article.md plus optional images. Douyin long articles also keep article.original.md (raw Markdown) and article.json (raw article_info). Douyin videos default to Douyin's official AI summary (requires Chrome with remote debugging; tries a disposable guest context first and falls back to the logged-in profile; no audio download, no ASR); set wantAsr=true to request a transcript instead (this skips the AI call), or wantDouyinAiSummary=false to skip the AI call without requesting ASR. Local ASR timeout is estimated from durationSec or overridden with asrTimeoutSec; long operations report progress. Returns local paths. Bilibili exposes subtitles and a storyboard; Douyin has neither, so Douyin downloads the video only when ASR/frames are requested; text pages skip ASR/ffmpeg entirely.",
+  "Cache video assets (subtitles, optional ASR, up to 6 storyboard frames; fall back to video download + ffmpeg if storyboard is unavailable), or parse a text page (Weixin public-account article, Bilibili dynamic/column, Douyin long article or image post, Xiaohongshu image note) into article.md plus optional images. Douyin long articles also keep article.original.md (raw Markdown) and article.json (raw article_info). Douyin videos default to Douyin's official AI summary (requires Chrome with remote debugging; tries a disposable guest context first and falls back to the logged-in profile; no audio download, no ASR); set wantAsr=true to request a transcript instead (this skips the AI call), or wantDouyinAiSummary=false to skip the AI call without requesting ASR. Xiaohongshu notes default to Diandian AI analysis via browser (requires logged-in Chrome; sends note ID to ai_chat and reads the reply; no media download); set wantAsr=true or wantKeyframes=true to skip Diandian and use the normal media pipeline, or wantXhsDiandianSummary=false to disable Diandian. Local ASR timeout is estimated from durationSec or overridden with asrTimeoutSec; long operations report progress. Returns local paths. Bilibili exposes subtitles and a storyboard; Douyin has neither, so Douyin downloads the video only when ASR/frames are requested; text pages skip ASR/ffmpeg entirely.",
   {
     url: z.string().optional(),
     id: z.string().optional(),
@@ -99,6 +99,8 @@ server.tool(
     keyframeIntervalSec: z.number().optional().default(10),
     wantDouyinAiSummary: z.boolean().optional()
       .describe("Douyin only: call Douyin's official AI summary (default on). Set false to skip it. Ignored on other platforms."),
+    wantXhsDiandianSummary: z.boolean().optional()
+      .describe("Xiaohongshu only: ask Diandian AI via browser (default on). Set false to skip. Ignored on other platforms."),
   },
   async (args, extra) => {
     const started = Date.now();
@@ -149,6 +151,7 @@ server.tool(
         wantKeyframes: args.wantKeyframes,
         keyframeIntervalSec: args.keyframeIntervalSec,
         wantDouyinAiSummary: args.wantDouyinAiSummary,
+        wantXhsDiandianSummary: args.wantXhsDiandianSummary,
       }, {
         signal: extra.signal,
         onProgress: (next) => { stage = next; reportProgress(); },

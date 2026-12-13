@@ -27,6 +27,8 @@ export interface PlatformAdapter {
   readonly platform: string;
   /** 是否支持复用已登录 Chrome 调用抖音官方 AI 总结（目前只有真实抖音适配器） */
   readonly supportsDouyinAiSummary?: boolean;
+  /** 是否支持通过浏览器向点点 AI 发送笔记 ID 获取分析 */
+  readonly supportsDiandianSummary?: boolean;
   canHandle(input: string): boolean;
   resolve(input: string): Promise<VideoRef>;
   fetchMedia(
@@ -34,4 +36,9 @@ export interface PlatformAdapter {
     destDir: string,
     options?: FetchAssetsOptions,
   ): Promise<MediaFetchResult>;
+  /** 点点 AI 分析（仅小红书适配器实现）；onLoginWait 用于未登录时向调用方报告等待登录 */
+  fetchDiandianSummary?(
+    ref: VideoRef,
+    options?: { signal?: AbortSignal; onLoginWait?: (message: string) => void },
+  ): Promise<{ text: string; source: "diandian" }>;
 }

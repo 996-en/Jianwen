@@ -15,6 +15,7 @@ const UA = xiaohongshuUserAgent();
 const MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
 const ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
 const ID = /^[0-9a-f]{24}$/i;
+export const XIAOHONGSHU_ID_RE = ID;
 
 type Note = {
   noteId?: string; type?: string; title?: string; desc?: string; time?: number;
@@ -77,6 +78,22 @@ export function xhsInputUrl(input: string): URL | null {
   if (!found.length) return null;
   const short = found.find((u) => /^(?:www\.)?xhslink\.(?:com|cn)$/i.test(u.hostname));
   return short ?? found[0];
+}
+
+/** 判断输入是否是小红书相关内容（URL 或裸 ID）。 */
+export function isXhsInput(input: string): boolean {
+  const trimmed = input.trim();
+  if (ID.test(trimmed)) return true;
+  return xhsInputUrl(trimmed) !== null;
+}
+
+/** 从输入中提取笔记 ID（裸 ID 或长链路径中的 ID）。 */
+export function xhsNoteIdFromInput(input: string): string | null {
+  const trimmed = input.trim();
+  if (ID.test(trimmed)) return trimmed.toLowerCase();
+  const url = xhsInputUrl(trimmed);
+  if (!url) return null;
+  return noteIdFromPath(url.pathname);
 }
 
 /** 从分享正文中截取可用于搜索刷新令牌的标题/话题（不含纯链接行）。 */
@@ -399,12 +416,42 @@ function noteStats(note: Note): VideoStats | undefined {
 
 export class XiaohongshuAdapter implements PlatformAdapter {
   readonly platform = "xiaohongshu";
-  canHandle(input: string): boolean { return xhsInputUrl(input) !== null; }
+  readonly supportsDiandianSummary = true;
+  canHandle(input: string): boolean { return isXhsInput(input); }
 
   async resolve(input: string): Promise<VideoRef> {
-    const url = await resolveUrl(input);
+    const trimmed = input.trim();
+    // 裸 ID 直接构造 URL，不经过短链跟随
+    if (ID.test(trimmed)) {
+      const id = trimmed.toLowerCase();
+      const url = `https://www.xiaohongshu.com/explore/${id}`;
+      return this.resolveWithFallback(id, url, input);
+    }
+    const url = await resolveUrl(trimmed);
     const id = pageId(url)!;
-    const { note, pageUrl } = await loadNote(url.toString(), id, input);
+    return this.resolveWithFallback(id, url.toString(), input);
+  }
+
+  /** 尝试读取笔记元数据；失败时如果支持点点则返回最小 ref，让点点兜底。 */
+  private async resolveWithFallback(id: string, pageUrl: string, rawInput: string): Promise<VideoRef> {
+    try {
+      const { note, pageUrl: resolvedUrl } = await loadNote(pageUrl, id, rawInput);
+      return this.buildRef(id, note, resolvedUrl);
+    } catch (e) {
+      // 点点模式不需要先读网页，构造最小 ref 让后续 fetchAssets 中的点点逻辑处理
+      if (this.supportsDiandianSummary) {
+        return {
+          platform: this.platform, id,
+          title: "小红书笔记", author: "未知作者", durationSec: 0,
+          pageUrl,
+          extras: { kind: "video", unresolved: true },
+        };
+      }
+      throw e;
+    }
+  }
+
+  private buildRef(id: string, note: Note, pageUrl: string): VideoRef {
     if (note.type !== "video" && note.type !== "normal") throw new VideoMcpError("暂不支持这种小红书笔记类型。", "UNSUPPORTED_URL");
     const time = note.time && Number.isFinite(note.time) ? new Date(note.time) : undefined;
     const stats = noteStats(note);
@@ -459,5 +506,11 @@ export class XiaohongshuAdapter implements PlatformAdapter {
       } catch { await fs.rm(dest, { force: true }); /* try next CDN address */ }
     }
     throw new VideoMcpError("无法下载小红书视频，链接可能过期或受到访问限制。", "DOWNLOAD_FAILED");
+  }
+
+  /** 通过浏览器向点点 AI 发送笔记 ID，获取分析结果。 */
+  async fetchDiandianSummary(ref: VideoRef, options?: { signal?: AbortSignal; onLoginWait?: (message: string) => void }): Promise<{ text: string; source: "diandian" }> {
+    const { fetchDiandianSummary } = await import("./xiaohongshu-diandian.js");
+    return fetchDiandianSummary(ref.id, options);
   }
 }

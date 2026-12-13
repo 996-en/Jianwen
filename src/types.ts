@@ -38,6 +38,8 @@ export interface FetchAssetsOptions {
   keyframeIntervalSec?: number;
   /** 抖音：是否调用官方 AI 总结；默认开启，设为 false 可关闭 */
   wantDouyinAiSummary?: boolean;
+  /** 小红书：是否通过浏览器向点点 AI 提问；默认开启，设为 false 可关闭 */
+  wantXhsDiandianSummary?: boolean;
 }
 
 export interface AssetManifest {
@@ -67,9 +69,9 @@ export interface AssetManifest {
   aiSummaryText?: string;
   aiSummaryPath?: string;
   aiSummaryJsonPath?: string;
-  aiSummarySource?: "douyin_ai";
-  /** guest = 托管无头游客 Chrome，account = 已登录 Chrome */
-  aiSummaryMode?: "guest" | "account";
+  aiSummarySource?: "douyin_ai" | "xiaohongshu_diandian";
+  /** guest = 托管无头游客 Chrome，account = 已登录 Chrome，diandian = 点点浏览器 */
+  aiSummaryMode?: "guest" | "account" | "diandian";
   notes?: string[];
 }
 
@@ -89,6 +91,8 @@ export class VideoMcpError extends Error {
       | "CACHE_MISS"
       | "DOUYIN_AI_UNAVAILABLE"
       | "DOUYIN_AI_EMPTY"
+      | "XHS_DIANDIAN_UNAVAILABLE"
+      | "XHS_DIANDIAN_LOGIN_EXPIRED"
       | "INTERNAL",
   ) {
     super(message);

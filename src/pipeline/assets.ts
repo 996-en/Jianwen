@@ -268,6 +268,80 @@ export async function fetchAssets(
   const destDir = await cache.ensureDir(ref);
   const notes: string[] = [];
 
+  // ── 小红书点点 AI 优先 ──────────────────────────────────
+  // 默认走点点分析：不下载媒体、不跑 ASR，直接在浏览器里问点点。
+  // 显式 wantAsr:true 或 wantKeyframes:true 时跳过点点走原有媒体流程。
+  const diandianSupported = ref.platform === "xiaohongshu" && adapter.supportsDiandianSummary === true;
+  const diandianEnabled =
+    diandianSupported &&
+    options.wantXhsDiandianSummary !== false &&
+    options.wantAsr !== true &&
+    !wantKeyframes &&
+    adapter.fetchDiandianSummary != null;
+
+  if (diandianEnabled) {
+    // 同一个笔记只问一次：已经有完整的点点结果就直接复用，避免重复请求
+    const cached = await cache.readManifest(ref).catch(() => null);
+    if (cached?.aiSummarySource === "xiaohongshu_diandian" && cached.aiSummaryText) {
+      return {
+        ...cached,
+        ref,
+        notes: [
+          ...(cached.notes ?? []),
+          "已复用本地缓存的点点分析，本次未重复提问",
+        ],
+      };
+    }
+
+    context.onProgress?.("正在通过浏览器向点点 AI 提问");
+    try {
+      const result = await adapter.fetchDiandianSummary!(ref, {
+        signal: context.signal,
+        onLoginWait: (msg) => context.onProgress?.(msg),
+      });
+      const aiSummaryPath = path.join(destDir, "diandian-ai.txt");
+      const aiSummaryJsonPath = path.join(destDir, "diandian-ai.json");
+      await fs.writeFile(aiSummaryPath, `${result.text}\n`, "utf8");
+      await fs.writeFile(
+        aiSummaryJsonPath,
+        `${JSON.stringify({ ref, createdAt: new Date().toISOString(), source: "xiaohongshu_diandian", text: result.text }, null, 2)}\n`,
+        "utf8",
+      );
+      notes.push(
+        "Used Xiaohongshu Diandian AI. " +
+        "This is an AI-generated analysis, not a verbatim transcript. " +
+        "Set wantAsr=true for audio transcription or wantKeyframes=true for frame extraction.",
+      );
+      const manifest: AssetManifest = {
+        ref,
+        createdAt: new Date().toISOString(),
+        cacheDir: destDir,
+        aiSummaryText: result.text,
+        aiSummaryPath,
+        aiSummaryJsonPath,
+        aiSummarySource: "xiaohongshu_diandian",
+        aiSummaryMode: "diandian",
+        notes,
+      };
+      await cache.writeManifest(manifest);
+      return manifest;
+    } catch (err) {
+      // 登录过期必须明确报错，不能静默回退
+      if (err instanceof Error && err.name === "XhsDiandianError") {
+        const kind = (err as any).kind;
+        if (kind === "login_expired") {
+          throw new VideoMcpError(
+            err.message,
+            "XHS_DIANDIAN_LOGIN_EXPIRED",
+          );
+        }
+      }
+      // 普通失败回退到原有媒体流程
+      notes.push(`点点 AI 不可用（${err instanceof Error ? err.message : String(err)}），回退到常规媒体获取。`);
+      context.onProgress?.("点点不可用，回退到常规媒体获取");
+    }
+  }
+
   context.onProgress?.("正在获取字幕、画面或音频");
   const media = await adapter.fetchMedia(ref, destDir, {
     wantSubtitles,

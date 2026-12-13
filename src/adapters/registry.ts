@@ -24,7 +24,7 @@ export function findAdapter(input: string): PlatformAdapter {
   const hit = adapters.find((a) => a.canHandle(input));
   if (!hit) {
     throw new VideoMcpError(
-      `No platform adapter for: ${input}. Supports Bilibili URLs/BV/av ids, Douyin video URLs or aweme ids, Weixin article URLs (mp.weixin.qq.com/s/...), and Xiaohongshu note URLs.`,
+      `No platform adapter for: ${input}. Supports Bilibili URLs/BV/av ids, Douyin video URLs or aweme ids, Weixin article URLs (mp.weixin.qq.com/s/...), Xiaohongshu note URLs or bare 24-char hex note IDs.`,
       "UNSUPPORTED_URL",
     );
   }
