@@ -30,6 +30,36 @@ export function diandianBrowserMode(): DiandianBrowserMode {
 }
 
 /**
+ * 是否把浏览器窗口放在屏幕内。默认放在屏幕外，调用时不会突然弹一个窗口挡住视线。
+ * 排查问题想看窗口时设 VIDEO_MCP_XHS_DIANDIAN_SHOW=1。
+ */
+export function diandianShowWindow(): boolean {
+  const raw = process.env.VIDEO_MCP_XHS_DIANDIAN_SHOW?.trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "on";
+}
+
+/**
+ * 程序自带 Chrome 的启动参数。抽成函数是为了让测试能检查参数是否齐全。
+ * 窗口默认开到屏幕外：仍是普通有头浏览器（渲染、指纹都不变），只是看不见。
+ * 需要扫码登录时会用 Browser.setWindowBounds 把它移回屏幕内，见 ensureLoggedIn。
+ */
+export function chromeLaunchArgs(profileDir: string, onScreen: boolean = diandianShowWindow()): string[] {
+  return [
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profileDir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    // 关掉 Chrome 自带的自动化标识（与抖音链路一致），否则 navigator.webdriver 会暴露
+    "--disable-blink-features=AutomationControlled",
+    "--window-size=1280,860",
+    ...(onScreen ? [] : ["--window-position=-32000,-32000"]),
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "about:blank",
+  ];
+}
+
+/**
  * 程序专用 Chrome 数据目录：登录状态存在这里，所以登录一次就长期有效。
  * 放在用户数据目录而不是项目缓存里，避免清缓存把登录态一起清掉。
  */
@@ -897,22 +927,10 @@ async function launchOwnChrome(signal?: AbortSignal): Promise<ManagedBrowser> {
   const exe = await findChrome();
   if (signal?.aborted) throw new XhsDiandianError("unavailable", "已取消");
 
-  const child = spawn(
-    exe,
-    [
-      "--remote-debugging-port=0",
-      `--user-data-dir=${profileDir}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      // 关掉 Chrome 自带的自动化标识（与抖音链路一致），否则 navigator.webdriver 会暴露
-      "--disable-blink-features=AutomationControlled",
-      "--window-size=1280,860",
-      "--disable-background-timer-throttling",
-      "--disable-renderer-backgrounding",
-      "about:blank",
-    ],
-    { stdio: "ignore", windowsHide: false },
-  );
+  const child = spawn(exe, chromeLaunchArgs(profileDir), {
+    stdio: "ignore",
+    windowsHide: false,
+  });
   ownedChromes.add(child);
   child.once("exit", () => ownedChromes.delete(child));
 
@@ -1279,6 +1297,35 @@ async function gotoAiChat(cdp: CdpSession, sid: string): Promise<void> {
   await new Promise(r => setTimeout(r, 1500));
 }
 
+/** 窗口移回屏幕内时的位置与大小：放在屏幕中间偏上，扫码时不用找。 */
+const ON_SCREEN_BOUNDS = { left: 80, top: 60, width: 1280, height: 860 };
+
+/**
+ * 把浏览器窗口移到屏幕内或屏幕外。
+ * Browser 域是浏览器级命令，不能带 sessionId；失败一律忽略（cdp 模式用的是别人的浏览器，
+ * 某些平台也不支持窗口控制），不该因为移窗口失败就中断提问。
+ */
+async function setWindowOnScreen(cdp: CdpSession, onScreen: boolean): Promise<boolean> {
+  try {
+    // 无参调用会报 "No web contents in the target"，必须先拿一个页面 targetId
+    const listed = await cdp.send("Target.getTargets");
+    const pages = (listed.targetInfos ?? []) as Array<{ targetId?: string; type?: string; url?: string }>;
+    const page = pages.find((t) => t.type === "page" && t.url?.includes("ai_chat")) ?? pages.find((t) => t.type === "page");
+    if (!page?.targetId) return false;
+
+    const replied = await cdp.send("Browser.getWindowForTarget", { targetId: page.targetId });
+    const windowId = replied.windowId;
+    if (typeof windowId !== "number") return false;
+    const bounds = onScreen
+      ? { ...ON_SCREEN_BOUNDS, windowState: "normal" }
+      : { left: -32000, top: -32000, width: 1280, height: 860, windowState: "normal" };
+    await cdp.send("Browser.setWindowBounds", { windowId, bounds });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 确认可以提问；不能提问时就地等用户登录，不新建标签页（避免页面来回跳）。
  *
@@ -1304,6 +1351,11 @@ async function ensureLoggedIn(
     if (await isChatReady(cdp, sid)) return sid;
     if (signal?.aborted) throw new XhsDiandianError("unavailable", "已取消");
     await pause(500, 900, signal);
+  }
+
+  // 窗口默认在屏幕外，这时候要用户看着窗口登录，先把它移回屏幕内
+  if (mode === "profile" && !diandianShowWindow()) {
+    await setWindowOnScreen(cdp, true);
   }
 
   const initialSession = await sessionCookieValue(cdp, sid);

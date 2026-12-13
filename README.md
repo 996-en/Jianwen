@@ -63,7 +63,8 @@ Cookie 会过期（几周到几个月），失效表现是 `COOKIE_REQUIRED` 或
 
 - 支持单篇公开视频和图文笔记，可传 `xhslink.com`／`xhslink.cn` 分享短链（或整段分享文字），也可传 `xiaohongshu.com/explore/<id>` 或 `/discovery/item/<id>` 长链，以及 24 位十六进制裸笔记 ID（如 `6b1cbe41000000000401e007`）。请保留原链接里的 `xsec_token` 等参数；旧链接打不开时可重新复制分享链接。
 - **视频默认使用点点 AI 分析。** `fetch_assets` 自动开一个独立的 Chrome，新开 `ai_chat` 标签页，发送笔记 ID 并读取点点回复，之后关掉这个标签页和浏览器。结果写入 `diandian-ai.txt` 和 `diandian-ai.json`（`aiSummarySource: "xiaohongshu_diandian"`，`aiSummaryMode: "diandian"`）。
-- **第一次用只需要登录一次。** 程序在 `%LOCALAPPDATA%\Jianwen\xhs-diandian-profile` 维护一个专用 Chrome 数据目录，登录信息存在里面，以后直接复用，你不用自己开浏览器。首次调用会弹出 Chrome 窗口，在里面扫码登录小红书即可，登录后自动继续（最多等 120 秒）。想换目录就设 `VIDEO_MCP_XHS_DIANDIAN_PROFILE`。
+- **第一次用只需要登录一次。** 程序在 `%LOCALAPPDATA%\Jianwen\xhs-diandian-profile` 维护一个专用 Chrome 数据目录，登录信息存在里面，以后直接复用，你不用自己开浏览器。首次调用会出现一个 Chrome 窗口（默认开在屏幕外，见下条），在里面扫码登录小红书即可，登录后自动继续（最多等 120 秒）。想换目录就设 `VIDEO_MCP_XHS_DIANDIAN_PROFILE`。
+- **平时窗口在屏幕外，不挡视线。** 程序启动的 Chrome 仍然是有头浏览器（渲染、指纹都和普通浏览器一致），但窗口放在坐标 `-32000,-32000`，所以你调用时不会突然弹一个窗口盖住屏幕——代价是任务栏/Alt+Tab 里还看得到它，任务管理器里也能看到进程。真要扫码登录时，程序会等 20 秒发现页面还不可用，就自动把窗口移回屏幕内（80,60 位置，1280×860）让你扫。想全程看着窗口排查问题，设 `VIDEO_MCP_XHS_DIANDIAN_SHOW=1`。
 - **会比你自己浏览器更容易触发验证。** 这个专用目录对小红书来说等于一台新设备，首次登录可能出现验证码或安全验证。程序不会去绕过这些验证，需要你手动处理。如果你更想用日常浏览器那个身份，见下面的 `cdp` 模式。
 - **`cdp` 模式（可选）。** 设 `VIDEO_MCP_XHS_DIANDIAN_MODE=cdp` 后，程序不再自己开浏览器，而是连接你已经开着的、带调试端口的 Chrome：完全退出 Chrome 后执行 `& "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222`，在该窗口登录小红书。此模式下程序只新开和关闭自己的标签页，不动你的浏览器进程。浏览器启动参数由你自己那条命令决定，所以反自动化开关是否生效取决于启动时有没有加 `--disable-blink-features=AutomationControlled`；逐字输入和页面脚本注入不受影响，仍然生效。也可用 `VIDEO_MCP_CHROME_CDP_URL=ws://127.0.0.1:<端口>/devtools/browser/<id>` 指定地址。
 - **不读不导出 Cookie。** 两种模式都不保存、不导出任何凭据；登录状态只在 Chrome 自己的配置目录里。
@@ -268,6 +269,7 @@ npx @modelcontextprotocol/inspector node dist/index.js
 | `VIDEO_MCP_XHS_DIANDIAN_PROFILE` | 专用 Chrome 数据目录；默认 `%LOCALAPPDATA%\Jianwen\xhs-diandian-profile`（macOS/Linux 在 `XDG_DATA_HOME` 或 `~/.local/share`）。登录一次后一直有效。 |
 | `VIDEO_MCP_XHS_DIANDIAN_MIN_INTERVAL_MS` | 两次真实提问之间的最小间隔，默认 `1000`（1 秒），`0` 关闭。命中缓存不受影响。 |
 | `VIDEO_MCP_XHS_DIANDIAN_HUMAN` | 提问过程拟人化，默认开启（逐字输入、真实鼠标事件、随机停顿、反自动化启动参数、抹掉 `navigator.webdriver`）。设 `0` 关闭，仅用于排查页面结构。 |
+| `VIDEO_MCP_XHS_DIANDIAN_SHOW` | 浏览器窗口是否放在屏幕内，默认 `0`（开在屏幕外，不挡视线；需要扫码登录时会自动移回来）。设 `1` 全程可见，方便排查页面。 |
 | `VIDEO_MCP_XHS_DIANDIAN_BREAKER` | 连续失败熔断状态文件；默认与 profile 目录同级。删掉即立刻恢复。 |
 | `VIDEO_MCP_WEIXIN_UA` | 自定义微信请求的 User-Agent（默认 Windows 上的 Chrome 156）。 |
 | `VIDEO_MCP_WEIXIN_CHKSM` | 可选：微信长链的 `chksm` 签名。短链通常不需要；显式值优先于缓存，否则复用上次成功的 token，再尝试相邻文章、搜索和内置文章种子。 |

@@ -14,6 +14,8 @@ import {
   groupTypingActions,
   buildDiandianStealthScript,
   diandianHumanizeEnabled,
+  diandianShowWindow,
+  chromeLaunchArgs,
 } from "../../src/adapters/xiaohongshu-diandian.js";
 
 /** 临时改环境变量，用完恢复，避免测试之间互相影响。 */
@@ -250,5 +252,38 @@ describe("程序专用 profile 目录", () => {
     withEnv("VIDEO_MCP_XHS_DIANDIAN_PROFILE", custom, () => {
       assert.equal(xhsDiandianProfileDir(), custom);
     });
+  });
+});
+
+describe("浏览器窗口位置", () => {
+  it("默认把窗口放到屏幕外，不弹出遮挡视线", () => {
+    withEnv("VIDEO_MCP_XHS_DIANDIAN_SHOW", undefined, () => {
+      const args = chromeLaunchArgs("C:/tmp/xhs-profile");
+      assert.ok(
+        args.includes("--window-position=-32000,-32000"),
+        `缺少屏幕外参数：${args.join(" ")}`,
+      );
+    });
+  });
+
+  it("设了 VIDEO_MCP_XHS_DIANDIAN_SHOW=1 就放在屏幕内", () => {
+    const args = chromeLaunchArgs("C:/tmp/xhs-profile", true);
+    assert.ok(!args.some((a) => a.startsWith("--window-position")), `不该有屏幕外参数：${args.join(" ")}`);
+  });
+
+  it("移到屏幕外不影响反自动化与后台节流参数", () => {
+    const args = chromeLaunchArgs("C:/tmp/xhs-profile");
+    assert.ok(args.includes("--disable-blink-features=AutomationControlled"));
+    assert.ok(args.includes("--disable-background-timer-throttling"));
+    assert.ok(args.includes("--disable-renderer-backgrounding"));
+    assert.ok(args.includes("--window-size=1280,860"));
+    assert.equal(args.at(-1), "about:blank");
+  });
+
+  it("窗口显示开关按环境变量变化", () => {
+    withEnv("VIDEO_MCP_XHS_DIANDIAN_SHOW", "1", () => assert.equal(diandianShowWindow(), true));
+    withEnv("VIDEO_MCP_XHS_DIANDIAN_SHOW", " on ", () => assert.equal(diandianShowWindow(), true));
+    withEnv("VIDEO_MCP_XHS_DIANDIAN_SHOW", "0", () => assert.equal(diandianShowWindow(), false));
+    withEnv("VIDEO_MCP_XHS_DIANDIAN_SHOW", undefined, () => assert.equal(diandianShowWindow(), false));
   });
 });
